@@ -57,7 +57,11 @@ if (Test-Path $tempUnpack) {
 New-Item -ItemType Directory -Path $tempUnpack -Force | Out-Null
 
 Write-Host "$blue[2/4] 正在解包 app.asar 进行代码注入...$reset"
-npx asar extract $asarFile $tempUnpack
+npx --yes @electron/asar extract $asarFile $tempUnpack
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "$pink[!] 解包 app.asar 失败 (exit code: $LASTEXITCODE)$reset"
+    exit 1
+}
 
 $utilsFile = Join-Path $tempUnpack "dist\utils.js"
 if (-not (Test-Path $utilsFile)) {
@@ -69,10 +73,18 @@ $utilsContent = [System.IO.File]::ReadAllText($utilsFile, [System.Text.Encoding]
 
 # 如果之前已有旧注入，先剔除再写入最新的 V3 引擎
 $startMark = '// === ANTIGRAVITY SELF-CONTAINED CYBER ACRYLIC THEME ENGINE'
+$endMark   = '// === END ANTIGRAVITY CYBER ACRYLIC THEME ENGINE ==='
 if ($utilsContent.Contains($startMark)) {
     $idx = $utilsContent.IndexOf($startMark)
-    $endIdx = $utilsContent.IndexOf('void win.loadURL(url);', $idx)
-    $utilsContent = $utilsContent.Substring(0, $idx) + $utilsContent.Substring($endIdx)
+    if ($utilsContent.Contains($endMark)) {
+        $endIdx = $utilsContent.IndexOf($endMark, $idx) + $endMark.Length
+        $utilsContent = $utilsContent.Substring(0, $idx) + $utilsContent.Substring($endIdx)
+    } else {
+        $legacyEnd = $utilsContent.IndexOf('void win.loadURL(url);', $idx)
+        if ($legacyEnd -gt $idx) {
+            $utilsContent = $utilsContent.Substring(0, $idx) + $utilsContent.Substring($legacyEnd)
+        }
+    }
 }
 
 # 3. 注入 V3 本地 Blob 内存播放 + 真帧进监测看门狗引擎
@@ -279,33 +291,33 @@ $injectionCode = @'
         hubContents.on('dom-ready', injectCustomTheme);
         hubContents.on('did-finish-load', injectCustomTheme);
     } catch (e) {}
+    // === END ANTIGRAVITY CYBER ACRYLIC THEME ENGINE ===
 '@
 
-$targetString = "void win.loadURL(url);"
-if ($utilsContent.Contains($targetString)) {
-    $utilsContent = $utilsContent.Replace($targetString, "$injectionCode`n    void win.loadURL(url);")
+$newAnchor = "registerWindowWebContents(win, hubContents);"
+$legacyAnchor = "void win.loadURL(url);"
+
+if ($utilsContent.Contains($newAnchor)) {
+    $utilsContent = $utilsContent.Replace($newAnchor, "$newAnchor`n$injectionCode")
     [System.IO.File]::WriteAllText($utilsFile, $utilsContent, [System.Text.Encoding]::UTF8)
-    Write-Host "$teal[3/4] 成功注入 V3 本地 Blob 防卡顿引擎到 utils.js！$reset"
+    Write-Host "$teal[3/4] 成功注入 V3 本地 Blob 防卡顿引擎到 utils.js (新锚点 registerWindowWebContents)！$reset"
+} elseif ($utilsContent.Contains($legacyAnchor)) {
+    $utilsContent = $utilsContent.Replace($legacyAnchor, "$injectionCode`n    $legacyAnchor")
+    [System.IO.File]::WriteAllText($utilsFile, $utilsContent, [System.Text.Encoding]::UTF8)
+    Write-Host "$teal[3/4] 成功注入 V3 本地 Blob 防卡顿引擎到 utils.js (旧锚点 loadURL)！$reset"
 } else {
-    Write-Host "$pink[!] 未找到挂载锚点 void win.loadURL(url);$reset"
+    Write-Host "$pink[!] 未找到可用挂载锚点 (registerWindowWebContents / loadURL)$reset"
     exit 1
 }
 
-# 4. 禁用静默后台自动覆盖 (updater.js)
-$updaterFile = Join-Path $tempUnpack "dist\updater.js"
-if (Test-Path $updaterFile) {
-    $upContent = [System.IO.File]::ReadAllText($updaterFile, [System.Text.Encoding]::UTF8)
-    $upContent = $upContent -replace "autoDownload\s*=\s*true;", "autoDownload = false;"
-    $upContent = $upContent -replace "autoInstallOnAppQuit\s*=\s*electron_1\.app\.isPackaged;", "autoInstallOnAppQuit = false;"
-    $upContent = $upContent -replace "function startAutoUpdateChecks\(\)\s*\{", "function startAutoUpdateChecks() { return;"
-    [System.IO.File]::WriteAllText($updaterFile, $upContent, [System.Text.Encoding]::UTF8)
-    Write-Host "$teal[3/4+] 已禁用静默后台自动下载与覆盖！$reset"
-}
-
-# 5. 重新打包为 app.asar
+# 4. 重新打包为 app.asar
 Write-Host "$blue[4/4] 正在重新打包 app.asar...$reset"
 $repackedAsar = Join-Path $resourcesDir "app.asar.patched"
-npx asar pack $tempUnpack $repackedAsar --unpack "node_modules/**"
+npx --yes @electron/asar pack $tempUnpack $repackedAsar --unpack "node_modules/**"
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path $repackedAsar)) {
+    Write-Host "$pink[!] 打包 app.asar 失败 (exit code: $LASTEXITCODE)$reset"
+    exit 1
+}
 Copy-Item -Path $repackedAsar -Destination $asarFile -Force
 Remove-Item -Path $repackedAsar -Force -ErrorAction SilentlyContinue
 Remove-Item -Path $tempUnpack -Recurse -Force -ErrorAction SilentlyContinue
